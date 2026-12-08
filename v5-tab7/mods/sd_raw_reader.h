@@ -18,6 +18,68 @@ static uint64_t rd64_le(const uint8_t *p) {
     return (uint64_t)rd32_le(p) | ((uint64_t)rd32_le(p + 4) << 32);
 }
 
+static const char *sd_lut_dirname(uint8_t idx) {
+    /* Fixed 5-byte stride avoids pointer tables (non-PIE R_ARM_ABS32 relocs). */
+    static const char names[] = "LUT\0\0LUT2\0LUT3\0LUT4\0";
+    return names + ((idx <= 3u ? (uint32_t)idx : 0u) * 5u);
+}
+
+static void parse_and_save_sd_groups(const uint8_t *raw, uint32_t len) {
+    uint8_t out[72];
+    for (uint32_t i = 0; i < 72u; i++) out[i] = 0u;
+    uint32_t pos = 0u;
+    if (len >= 3u && raw[0] == 0xefu && raw[1] == 0xbbu && raw[2] == 0xbfu) pos = 3u;
+    int any = 0;
+    for (uint32_t g = 0u; g < 4u && pos < len; g++) {
+        uint8_t *dst = out + g * 18u;
+        uint32_t k = 0u;
+        while (pos < len && raw[pos] != '\n') {
+            uint8_t ch = raw[pos++];
+            if (ch == '\r') continue;
+            if (k < 17u) dst[k++] = ch;
+        }
+        if (pos < len && raw[pos] == '\n') pos++;
+        while (k > 0u && (dst[k - 1u] & 0xc0u) == 0x80u) {
+            uint32_t lead = k - 1u;
+            while (lead > 0u && (dst[lead] & 0xc0u) == 0x80u) lead--;
+            uint8_t b0 = dst[lead];
+            uint32_t need = (b0 < 0x80u) ? 1u : ((b0 & 0xe0u) == 0xc0u ? 2u : ((b0 & 0xf0u) == 0xe0u ? 3u : 4u));
+            if (k - lead >= need) break;
+            k = lead;
+        }
+        dst[k] = 0u;
+        if (k > 0u) any = 1;
+    }
+    if (!any) return;
+    static const char ram_p[] = "/tmp_bt/mods/sd_groups.bin";
+    int fd = (int)sc3(5, (long)ram_p, 0x241, 0644);
+    if (fd >= 0) {
+        sc3(4, fd, (long)out, 72);
+        sc3(6, fd, 0, 0);
+    }
+    static const char per_p[] = "/tmp/a6400-sdgroups.bin";
+    uint8_t prev[72];
+    int same = 0;
+    int rfd = (int)sc3(5, (long)per_p, 0, 0);
+    if (rfd >= 0) {
+        long rr = sc3(3, rfd, (long)prev, 72);
+        sc3(6, rfd, 0, 0);
+        if (rr == 72) {
+            same = 1;
+            for (uint32_t i = 0; i < 72u; i++) {
+                if (prev[i] != out[i]) { same = 0; break; }
+            }
+        }
+    }
+    if (!same) {
+        int pfd = (int)sc3(5, (long)per_p, 0x241, 0644);
+        if (pfd >= 0) {
+            sc3(4, pfd, (long)out, 72);
+            sc3(6, pfd, 0, 0);
+        }
+    }
+}
+
 static char ascii_up(char c) {
     return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
 }
@@ -129,6 +191,7 @@ static int exfat_walk_dir(volatile struct live_state *s, const struct exfat_ctx 
     char fname[64];
     uint32_t nlen = 0u;
     int loaded = 0;
+    int found_dir = 0;
 
     for (uint32_t ci = 0; ci < 32u && cl >= 2u && cl < ex->clus_cnt + 2u; ci++) {
         uint64_t cl_off = ex->heap_off + ((uint64_t)(cl - 2u) << ex->clus_shift);
@@ -137,11 +200,11 @@ static int exfat_walk_dir(volatile struct live_state *s, const struct exfat_ctx 
         for (uint32_t off = 0; off < max_bytes; off += 4096u) {
             uint32_t chunk = max_bytes - off;
             if (chunk > 4096u) chunk = 4096u;
-            if (!raw_read_exact(ex->fd, cl_off + off, io, chunk)) return target_dir ? 0 : loaded;
+            if (!raw_read_exact(ex->fd, cl_off + off, io, chunk)) return target_dir ? found_dir : loaded;
             for (uint32_t pos = 0; pos + 32u <= chunk; pos += 32u) {
                 const uint8_t *e = io + pos;
                 uint8_t etype = e[0];
-                if (etype == 0x00u) return target_dir ? 0 : loaded;
+                if (etype == 0x00u) return target_dir ? found_dir : loaded;
                 if (etype == 0x85u) {
                     rem_sec = e[1];
                     is_dir = (rd16_le(e + 4) & 0x10u) != 0u;
@@ -171,7 +234,14 @@ static int exfat_walk_dir(volatile struct live_state *s, const struct exfat_ctx 
                             if (is_dir && ascii_ieq(fname, target_dir)) {
                                 *out_cl = first_cl;
                                 *out_nofat = no_fat;
-                                return 1;
+                                found_dir = 1;
+                            } else if (!is_dir && data_len > 0u && data_len <= 256u &&
+                                       first_cl >= 2u && ascii_ieq(fname, "LUT_GROUPS.TXT")) {
+                                uint8_t gbuf[256];
+                                uint64_t goff = ex->heap_off + ((uint64_t)(first_cl - 2u) << ex->clus_shift);
+                                if (raw_read_exact(ex->fd, goff, gbuf, (uint32_t)data_len)) {
+                                    parse_and_save_sd_groups(gbuf, (uint32_t)data_len);
+                                }
                             }
                         } else {
                             if (!is_dir && data_len == (uint64_t)sizeof(struct custom_lut_file) &&
@@ -186,7 +256,7 @@ static int exfat_walk_dir(volatile struct live_state *s, const struct exfat_ctx 
         }
         cl = exfat_next_clus(ex, cl, start_nofat);
     }
-    return target_dir ? 0 : loaded;
+    return target_dir ? found_dir : loaded;
 }
 
 static int scan_exfat_part(volatile struct live_state *s, int fd, uint64_t part_off, const uint8_t *vbr) {
@@ -205,13 +275,14 @@ static int scan_exfat_part(volatile struct live_state *s, int fd, uint64_t part_
     int found = 0;
     uint32_t d1_cl = 0u, d2_cl = 0u;
     int d1_nf = 0, d2_nf = 0;
+    const char *lut_dir = sd_lut_dirname(s->sd_dir_idx);
     if (exfat_walk_dir(s, &ex, ex.root_clus, 0, "A6400", &d1_cl, &d1_nf)) {
-        if (exfat_walk_dir(s, &ex, d1_cl, d1_nf, "LUT", &d2_cl, &d2_nf)) {
+        if (exfat_walk_dir(s, &ex, d1_cl, d1_nf, lut_dir, &d2_cl, &d2_nf)) {
             found += exfat_walk_dir(s, &ex, d2_cl, d2_nf, 0, 0, 0);
         }
     }
     if (s->custom_cnt < MAX_CUSTOM_LUTS &&
-        exfat_walk_dir(s, &ex, ex.root_clus, 0, "LUT", &d1_cl, &d1_nf)) {
+        exfat_walk_dir(s, &ex, ex.root_clus, 0, lut_dir, &d1_cl, &d1_nf)) {
         found += exfat_walk_dir(s, &ex, d1_cl, d1_nf, 0, 0, 0);
     }
     if (found > 0) {
@@ -358,12 +429,13 @@ static int scan_fat32_part(volatile struct live_state *s, int fd, uint64_t part_
 
     int found = 0;
     uint32_t d1 = 0u, d2 = 0u;
+    const char *lut_dir = sd_lut_dirname(s->sd_dir_idx);
     if (fat32_walk_dir(s, &f, f.root_clus, "A6400", &d1)) {
-        if (fat32_walk_dir(s, &f, d1, "LUT", &d2)) {
+        if (fat32_walk_dir(s, &f, d1, lut_dir, &d2)) {
             found += fat32_walk_dir(s, &f, d2, 0, 0);
         }
     }
-    if (s->custom_cnt < MAX_CUSTOM_LUTS && fat32_walk_dir(s, &f, f.root_clus, "LUT", &d1)) {
+    if (s->custom_cnt < MAX_CUSTOM_LUTS && fat32_walk_dir(s, &f, f.root_clus, lut_dir, &d1)) {
         found += fat32_walk_dir(s, &f, d1, 0, 0);
     }
     if (found > 0) {
@@ -444,17 +516,25 @@ static void scan_raw_sd_dev(volatile struct live_state *s, const char *dev) {
 static void scan_sd_custom_luts(volatile struct live_state *s) {
     s->custom_cnt = 0u;
     /* 1. Fast path: mounted VFS dirs (FAT32 / tmpfs staging) */
-    const char *dirs =
-        "/mnt/mmca1/A6400/LUT\0"
-        "/media/mmca1/A6400/LUT\0"
-        "/mnt/mmca1/LUT\0"
-        "/media/mmca1/LUT\0"
-        "/tmp_bt/mods/custom_lut\0"
-        "/tmp_bt/mods\0";
-    for (const char *d = dirs; *d && s->custom_cnt < MAX_CUSTOM_LUTS; ) {
-        scan_custom_dir(s, d);
-        while (*d) d++;
-        d++;
+    const char *lut_dir = sd_lut_dirname(s->sd_dir_idx);
+    const char *prefixes =
+        "/mnt/mmca1/A6400/\0"
+        "/media/mmca1/A6400/\0"
+        "/mnt/mmca1/\0"
+        "/media/mmca1/\0";
+    for (const char *p = prefixes; *p && s->custom_cnt < MAX_CUSTOM_LUTS; ) {
+        char path[64];
+        int k = 0;
+        for (int i = 0; p[i] && k < 56; i++) path[k++] = p[i];
+        for (int i = 0; lut_dir[i] && k < 63; i++) path[k++] = lut_dir[i];
+        path[k] = '\0';
+        scan_custom_dir(s, path);
+        while (*p) p++;
+        p++;
+    }
+    if (s->sd_dir_idx == 0u && s->custom_cnt < MAX_CUSTOM_LUTS) {
+        scan_custom_dir(s, "/tmp_bt/mods/custom_lut");
+        scan_custom_dir(s, "/tmp_bt/mods");
     }
     /* 2. Mountless strictly read-only raw block-device exFAT (64-bit) & FAT32 SD reader! */
     const char *devs =

@@ -188,6 +188,7 @@ struct live_state {
     uint8_t  geom_saved;
     uint8_t  isp_profile;     /* 0=unverified, 1=2021, 2=2019, 3=dyn_scan, 0xff=nomatch */
     uint8_t  custom_cnt;      /* 0..MAX_CUSTOM_LUTS loaded from SD card */
+    uint8_t  sd_dir_idx;      /* 0=LUT, 1=LUT2, 2=LUT3, 3=LUT4 */
     uint8_t  ui_lang;         /* 0=zh_TW, 1=zh_CN, 2=en (from /proc/self/maps) */
     uint8_t  stock_mat_ok;    /* 1 once this camera's real factory A0/A1/B2 are snapshotted */
     uint32_t pack_len;
@@ -505,6 +506,7 @@ static void load_default_pack(volatile struct live_state *s) {
 
 static void load_sd_pack_cfg(volatile struct live_state *s) {
     load_default_pack(s);
+    s->sd_dir_idx = 0u;
     int fd = (int)sc3(5, (long)CFG_PATH, 0, 0);
     if (fd < 0) { s->last_cfg_sig = 0u; return; }
     uint8_t cfg[80];
@@ -512,6 +514,7 @@ static void load_sd_pack_cfg(volatile struct live_state *s) {
     sc3(6, fd, 0, 0);
     if (r < 24 || cfg[0] != 'F' || cfg[1] != 'L' || cfg[2] != 'C' || cfg[3] != 'F') return;
     if (!cfg[4]) { s->last_cfg_sig = 0u; return; } /* SD_LUT_Pack disabled */
+    s->sd_dir_idx = (cfg[10] <= 3u) ? cfg[10] : 0u;
 
     /* Only apply SD_LUT_Pack default contrast/sat/strength when its settings actually changed,
      * preserving the user's manual 7-slot adjustments across re-opens. */

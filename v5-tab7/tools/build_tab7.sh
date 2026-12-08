@@ -165,6 +165,7 @@ check_elf_syms "$OUT/sdpack.elf"
     --submenu-item "飽和度:0:0 標準|+1 鮮豔|-1 淡雅" \
     --submenu-item "套用強度:0:100% 全效|75% 適中|50% 輕微" \
     --submenu-item "LUT 快捷鍵:0:長按 MENU|長按 C1|長按 C2(刪)|長按 AEL|關閉" \
+    --submenu-item "SD 目錄:0:LUT 1組|LUT2 2組|LUT3 3組|LUT4 4組" \
     --out "$OUT/SD_LUT_Pack.mod" > "$OUT/sdpack_pack.json"
 
 # 6. Build ShutterSound_2019/2021.mod (V4.3 InfraInput burst + rapid tap, binds external PCMs)

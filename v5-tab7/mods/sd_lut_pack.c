@@ -11,12 +11,13 @@
 #define LOG_PATH       "/tmp_bt/mods/sd_lut_pack.log"
 
 /* Written directly by Mod Loader v2 from submenu UI before on() / on change.
- * 5 items:
+ * 6 items:
  *   [0] pack_idx     (0..4: All 10, Fuji+Pol, Kodak+Agfa, Mono, SD Only 18)
  *   [1] contrast_idx (0..3)
  *   [2] sat_idx      (0..2)
  *   [3] strength_idx (0..2)
  *   [4] hotkey_idx   (0=Hold MENU, 1=Hold C1, 2=Hold C2/Del, 3=Hold AEL, 4=OFF)
+ *   [5] sd_dir_idx   (0=LUT, 1=LUT2, 2=LUT3, 3=LUT4 -> up to 4x18 = 72 SD LUTs)
  */
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define sd_pack_cfg ((volatile uint8_t *)__smod_bss)
@@ -48,14 +49,21 @@ static void copy_pack_path(uint8_t idx, uint8_t *dst) {
     for (int i = 0; fn[i] && n < 63; i++) dst[n++] = (uint8_t)fn[i];
 }
 
-static void write_hotkey(uint8_t hk, int persist) {
+static void write_hotkey(uint8_t hk, uint8_t pk, uint8_t dir, int persist) {
     if (hk > 4u) hk = 0u;
+    if (pk > 4u) pk = 0u;
+    if (dir > 3u) dir = 0u;
     uint8_t b[16];
     for (int i = 0; i < 16; i++) b[i] = 0u;
     b[0] = 'L'; b[1] = 'T'; b[2] = 'H'; b[3] = 'K';
     b[4] = 1u;
     b[5] = hk;
     b[6] = (uint8_t)(hk ^ 0x5au);
+    /* Extended persistent fields (backward-compatible with v1 readers checking b[0..6]) */
+    b[7] = 'D';
+    b[8] = pk;
+    b[9] = dir;
+    b[10] = (uint8_t)((pk ^ dir ^ 0xa5u) & 0xffu);
     int fd = (int)sc3(5, (long)HK_RAM_PATH, 0x241, 0644);
     if (fd >= 0) {
         sc3(4, fd, (long)b, 16);
@@ -70,7 +78,8 @@ static void write_hotkey(uint8_t hk, int persist) {
     }
 }
 
-static int load_persist_hotkey(uint8_t *out_hk) {
+static int load_persist_prefs(uint8_t *out_hk, uint8_t *out_pk, uint8_t *out_dir, int *has_ext) {
+    *has_ext = 0;
     int fd = (int)sc3(5, (long)HK_PERSIST, 0, 0);
     if (fd < 0) return 0;
     uint8_t b[16];
@@ -79,6 +88,12 @@ static int load_persist_hotkey(uint8_t *out_hk) {
     if (r < 7 || b[0] != 'L' || b[1] != 'T' || b[2] != 'H' || b[3] != 'K' || b[4] != 1u) return 0;
     if (b[5] > 4u || b[6] != (uint8_t)(b[5] ^ 0x5au)) return 0;
     *out_hk = b[5];
+    if (r >= 11 && b[7] == 'D' && b[8] <= 4u && b[9] <= 3u &&
+        b[10] == (uint8_t)((b[8] ^ b[9] ^ 0xa5u) & 0xffu)) {
+        *out_pk = b[8];
+        *out_dir = b[9];
+        *has_ext = 1;
+    }
     return 1;
 }
 
@@ -92,6 +107,7 @@ static void write_cfg(int enabled) {
     buf[7] = sd_pack_cfg[2];
     buf[8] = sd_pack_cfg[3];
     buf[9] = sd_pack_cfg[4];
+    buf[10] = (sd_pack_cfg[5] <= 3u) ? sd_pack_cfg[5] : 0u;
     copy_pack_path(sd_pack_cfg[0], buf + 16);
     int fd = (int)sc3(5, (long)CFG_PATH, 0x241, 0644);
     if (fd >= 0) {
@@ -111,6 +127,7 @@ static void log_cfg(int on) {
     b[n++] = ' '; b[n++] = 's'; b[n++] = '='; b[n++] = (char)('0' + (sd_pack_cfg[2] & 7u));
     b[n++] = ' '; b[n++] = 'k'; b[n++] = '='; b[n++] = (char)('0' + (sd_pack_cfg[3] & 7u));
     b[n++] = ' '; b[n++] = 'h'; b[n++] = '='; b[n++] = (char)('0' + (sd_pack_cfg[4] & 7u));
+    b[n++] = ' '; b[n++] = 'd'; b[n++] = '='; b[n++] = (char)('0' + (sd_pack_cfg[5] & 7u));
     b[n++] = '\n';
     int fd = (int)sc3(5, (long)LOG_PATH, 0x241, 0644);
     if (fd >= 0) {
@@ -122,16 +139,21 @@ static void log_cfg(int on) {
 __attribute__((section(".text.sdpack_life"), used))
 void sdpack_life(int on) {
     if (on == 3) {
-        uint8_t hk = 0u;
-        if (load_persist_hotkey(&hk)) {
+        uint8_t hk = 0u, pk = 0u, dir = 0u;
+        int has_ext = 0;
+        if (load_persist_prefs(&hk, &pk, &dir, &has_ext)) {
             sd_pack_cfg[4] = hk;
+            if (has_ext) {
+                sd_pack_cfg[0] = pk;
+                sd_pack_cfg[5] = dir;
+            }
         }
-        write_hotkey(sd_pack_cfg[4], 0);
+        write_hotkey(sd_pack_cfg[4], sd_pack_cfg[0], sd_pack_cfg[5], 0);
         write_cfg(1);
         log_cfg(1);
         return;
     }
-    write_hotkey(sd_pack_cfg[4], (on != 0) ? 1 : 0);
+    write_hotkey(sd_pack_cfg[4], sd_pack_cfg[0], sd_pack_cfg[5], (on != 0) ? 1 : 0);
     write_cfg(on);
     log_cfg(on);
 }

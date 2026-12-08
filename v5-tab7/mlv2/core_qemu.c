@@ -273,6 +273,11 @@ static const char *tr_text(const char *s, int lang) {
     if (!ml_strcmp(s, "飽和度"))         return lang == LANG_ZH_CN ? "饱和度" : "Saturation";
     if (!ml_strcmp(s, "套用強度"))       return lang == LANG_ZH_CN ? "套用强度" : "Strength";
     if (!ml_strcmp(s, "LUT 快捷鍵"))     return lang == LANG_ZH_CN ? "LUT 快捷键" : "LUT Hotkey";
+    if (!ml_strcmp(s, "SD 目錄"))        return lang == LANG_ZH_CN ? "SD 目录" : "SD Folder";
+    if (!ml_strcmp(s, "LUT 1組"))        return lang == LANG_ZH_CN ? "LUT 1组" : "LUT #1";
+    if (!ml_strcmp(s, "LUT2 2組"))       return lang == LANG_ZH_CN ? "LUT2 2组" : "LUT2 #2";
+    if (!ml_strcmp(s, "LUT3 3組"))       return lang == LANG_ZH_CN ? "LUT3 3组" : "LUT3 #3";
+    if (!ml_strcmp(s, "LUT4 4組"))       return lang == LANG_ZH_CN ? "LUT4 4组" : "LUT4 #4";
     if (!ml_strcmp(s, "全10款膠片"))     return lang == LANG_ZH_CN ? "全10款胶片" : "All 10 Films";
     if (!ml_strcmp(s, "富士+拍立得"))    return lang == LANG_ZH_CN ? "富士+拍立得" : "Fuji+Polaroid";
     if (!ml_strcmp(s, "柯達+愛克發"))    return lang == LANG_ZH_CN ? "柯达+爱克发" : "Kodak+Agfa";
@@ -1433,7 +1438,34 @@ static int process_reload(Ctx *c) {
     return 1;
 }
 
+static void apply_sd_group_names(Mod *m) {
+    if (!m || !m->sub_count) return;
+    int item_idx = -1;
+    for (uint32_t i = 0; i < m->sub_count; i++) {
+        if (!ml_strcmp(m->sub_items[i].label, "SD 目錄")) { item_idx = (int)i; break; }
+    }
+    if (item_idx < 0) return;
+    uint8_t buf[72];
+    int fd = ml_open("/tmp_bt/mods/sd_groups.bin", ML_O_RDONLY);
+    if (fd < 0) fd = ml_open("/tmp/a6400-sdgroups.bin", ML_O_RDONLY);
+    if (fd < 0) return;
+    int r = ml_read(fd, buf, 72);
+    ml_close(fd);
+    if (r != 72) return;
+    SmodSubmenuItem *it = &m->sub_items[item_idx];
+    for (uint32_t k = 0; k < 4u && k < it->opt_count; k++) {
+        const char *src = (const char *)(buf + k * 18u);
+        if (src[0]) {
+            ml_memcpy(it->opts[k], src, 17);
+            it->opts[k][17] = 0;
+        }
+    }
+}
+
 static void menu_switch_view(Ctx *c, uint32_t menu, int32_t new_sub_mod, uint32_t focus_idx) {
+    if (new_sub_mod >= 0 && (uint32_t)new_sub_mod < c->mod_count) {
+        apply_sd_group_names(&c->mods[new_sub_mod]);
+    }
     c->sub_mod = new_sub_mod;
     build_tree(c);
     uint32_t pg = focus_idx >= 12u ? 2u : (focus_idx >= 6u ? 1u : 0u);
